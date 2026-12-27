@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Idle Shutdown Guard Settings
+Name[ru]=Настройки автовыключения
+Exec=/usr/bin/idle-shutdown-guard --settings
+Icon=idle-shutdown-guard
+Terminal=false
+Categories=Settings;Utility;

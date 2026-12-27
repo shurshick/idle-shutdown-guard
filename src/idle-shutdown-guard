@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import configparser
-import getpass
+import argparse
+import math
+import tempfile
 import os
 import shlex
 import shutil
@@ -46,8 +48,17 @@ def log(message: str) -> None:
 
 
 def load_config() -> Config:
-    parser = configparser.ConfigParser()
-    parser.read([SYSTEM_CONFIG, USER_CONFIG])
+    parser = configparser.ConfigParser(interpolation=None)
+    for path in (SYSTEM_CONFIG, USER_CONFIG):
+        layer = configparser.ConfigParser(interpolation=None)
+        try:
+            with path.open(encoding="utf-8-sig") as file:
+                layer.read_file(file)
+        except FileNotFoundError:
+            continue
+        if not layer.has_section("settings"):
+            raise ValueError(f"{path}: нет секции [settings]")
+        parser.read_dict({"settings": dict(layer["settings"])})
     section = parser["settings"] if parser.has_section("settings") else {}
     cfg = Config()
 
@@ -57,19 +68,16 @@ def load_config() -> Config:
             return True
         if raw in {"0", "no", "false", "off"}:
             return False
-        log(f"invalid boolean for {name}={raw!r}; using {default}")
-        return default
+        raise ValueError(f"{name}: ожидается yes или no")
 
     def get_int(name: str, default: int, minimum: int, maximum: int) -> int:
         raw = section.get(name, str(default))
         try:
             value = int(raw)
         except ValueError:
-            log(f"invalid integer for {name}={raw!r}; using {default}")
-            return default
+            raise ValueError(f"{name}: ожидается целое число") from None
         if not minimum <= value <= maximum:
-            log(f"{name}={value} is outside {minimum}..{maximum}; using {default}")
-            return default
+            raise ValueError(f"{name}: допустимо {minimum}..{maximum}")
         return value
 
     cfg.tray_enabled = get_bool("tray_enabled", cfg.tray_enabled)
@@ -83,12 +91,24 @@ def load_config() -> Config:
         "check_interval_seconds", cfg.check_interval_seconds, 5, 3600
     )
     cfg.shutdown_command = section.get("shutdown_command", cfg.shutdown_command).strip()
+    validate_command(cfg.shutdown_command)
     return cfg
+
+
+def validate_command(command: str) -> list[str]:
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        raise ValueError("Проверьте кавычки в команде выключения") from None
+    if not args or not args[0] or "\x00" in command or "\n" in command:
+        raise ValueError("Укажите команду выключения в одну строку")
+    return args
 
 
 def save_user_config(cfg: Config) -> None:
     USER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    parser = configparser.ConfigParser()
+    validate_command(cfg.shutdown_command)
+    parser = configparser.ConfigParser(interpolation=None)
     parser["settings"] = {
         "tray_enabled": "yes" if cfg.tray_enabled else "no",
         "begin_hour": str(cfg.begin_hour),
@@ -98,8 +118,15 @@ def save_user_config(cfg: Config) -> None:
         "check_interval_seconds": str(cfg.check_interval_seconds),
         "shutdown_command": cfg.shutdown_command,
     }
-    with USER_CONFIG.open("w", encoding="utf-8") as handle:
-        parser.write(handle)
+    handle = tempfile.NamedTemporaryFile("w", dir=USER_CONFIG.parent,
+                                         encoding="utf-8", delete=False)
+    try:
+        with handle:
+            parser.write(handle)
+        os.replace(handle.name, USER_CONFIG)
+    except OSError:
+        os.unlink(handle.name)
+        raise
 
 
 def command_output(args: list[str]) -> str | None:
@@ -112,7 +139,7 @@ def command_output(args: list[str]) -> str | None:
             text=True,
             timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -120,13 +147,16 @@ def command_output(args: list[str]) -> str | None:
 
 
 def idle_from_xprintidle() -> float | None:
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
+        return None
     if not os.environ.get("DISPLAY") or not shutil.which("xprintidle"):
         return None
     out = command_output(["xprintidle"])
     if out is None:
         return None
     try:
-        return int(out) / 1000.0
+        value = int(out)
+        return value / 1000.0 if 0 <= value <= 0xffffffff else None
     except ValueError:
         return None
 
@@ -141,21 +171,21 @@ def parse_loginctl_properties(text: str) -> dict[str, str]:
 
 
 def idle_from_logind() -> float | None:
-    user = getpass.getuser()
-    out = command_output(["loginctl", "show-user", user, "--no-pager"])
+    out = command_output(["loginctl", "show-user", str(os.getuid()), "--no-pager"])
     if out is None:
         return None
 
     props = parse_loginctl_properties(out)
-    if props.get("IdleHint", "no").lower() not in {"yes", "true"}:
-        return 0.0
+    hint = props.get("IdleHint", "").lower()
+    if hint not in {"yes", "true"}:
+        return 0.0 if hint in {"no", "false"} else None
 
     raw_since = props.get("IdleSinceHint", "0")
     try:
         idle_since_usec = int(raw_since)
     except ValueError:
         return None
-    if idle_since_usec <= 0:
+    if not 0 < idle_since_usec <= time.time() * 1_000_000:
         return None
 
     return max(0.0, time.time() - (idle_since_usec / 1_000_000.0))
@@ -166,15 +196,6 @@ def idle_seconds() -> float | None:
     if x11_idle is not None:
         return x11_idle
     return idle_from_logind()
-
-
-def warning_text(cfg: Config) -> str:
-    return (
-        "Пользователь неактивен больше "
-        f"{cfg.idle_minutes} минут.\n\n"
-        "Компьютер будет выключен, если в течение "
-        f"{cfg.warning_timeout_minutes} минут не отложить выключение."
-    )
 
 
 def load_gtk() -> bool:
@@ -204,116 +225,11 @@ def icon_path() -> str | None:
     return None
 
 
-def ask_defer_with_gtk(cfg: Config) -> bool | None:
-    if Gtk is None:
-        return None
-
-    dialog = Gtk.MessageDialog(
-        transient_for=None,
-        flags=0,
-        message_type=Gtk.MessageType.WARNING,
-        buttons=Gtk.ButtonsType.NONE,
-        text="Плановое выключение",
-    )
-    dialog.format_secondary_text(warning_text(cfg))
-    dialog.add_button(f"Отложить на {cfg.defer_minutes} минут", Gtk.ResponseType.YES)
-    dialog.add_button("Выключить сейчас", Gtk.ResponseType.NO)
-    dialog.set_keep_above(True)
-    dialog.set_default_response(Gtk.ResponseType.YES)
-
-    timeout_id = GLib.timeout_add_seconds(
-        cfg.warning_timeout_minutes * 60,
-        lambda: dialog.response(Gtk.ResponseType.NO) or False,
-    )
-    response = dialog.run()
-    if timeout_id:
-        GLib.source_remove(timeout_id)
-    dialog.destroy()
-    while Gtk.events_pending():
-        Gtk.main_iteration()
-    return response == Gtk.ResponseType.YES
-
-
-def ask_defer_with_zenity(cfg: Config) -> bool | None:
-    if not shutil.which("zenity"):
-        return None
-    result = subprocess.run(
-        [
-            "zenity",
-            "--question",
-            f"--timeout={cfg.warning_timeout_minutes * 60}",
-            "--title=Плановое выключение",
-            f"--text={warning_text(cfg)}",
-            f"--ok-label=Отложить на {cfg.defer_minutes} минут",
-            "--cancel-label=Выключить сейчас",
-            "--width=420",
-        ],
-        check=False,
-    )
-    return result.returncode == 0
-
-
-def ask_defer_with_kdialog(cfg: Config) -> bool | None:
-    if not shutil.which("kdialog"):
-        return None
-    result = subprocess.run(
-        [
-            "kdialog",
-            "--title",
-            "Плановое выключение",
-            "--yesno",
-            warning_text(cfg),
-            "--yes-label",
-            f"Отложить на {cfg.defer_minutes} минут",
-            "--no-label",
-            "Выключить сейчас",
-        ],
-        check=False,
-        timeout=cfg.warning_timeout_minutes * 60,
-    )
-    return result.returncode == 0
-
-
-def ask_defer_with_notification(cfg: Config) -> bool:
-    if shutil.which("notify-send"):
-        subprocess.run(
-            [
-                "notify-send",
-                "-u",
-                "critical",
-                "Плановое выключение",
-                warning_text(cfg),
-            ],
-            check=False,
-        )
-    time.sleep(cfg.warning_timeout_minutes * 60)
-    return False
-
-
-def ask_defer(cfg: Config) -> bool:
-    for asker in (ask_defer_with_gtk, ask_defer_with_zenity, ask_defer_with_kdialog):
-        try:
-            answer = asker(cfg)
-        except subprocess.TimeoutExpired:
-            return False
-        if answer is not None:
-            return answer
-    return ask_defer_with_notification(cfg)
-
-
-def run_shutdown(cfg: Config) -> None:
-    if not cfg.shutdown_command:
-        log("shutdown_command is empty; refusing to shut down")
-        return
-    log(f"executing shutdown command: {cfg.shutdown_command}")
-    subprocess.run(shlex.split(cfg.shutdown_command), check=False)
-
-
 def should_watch_now(cfg: Config, now: datetime) -> bool:
     hour = now.hour
     if QUIET_START_HOUR <= hour < QUIET_END_HOUR:
         return False
-    if cfg.begin_hour >= QUIET_END_HOUR:
+    if cfg.begin_hour >= QUIET_START_HOUR:
         return hour >= cfg.begin_hour or hour < QUIET_START_HOUR
     return hour >= cfg.begin_hour
 
@@ -321,208 +237,368 @@ def should_watch_now(cfg: Config, now: datetime) -> bool:
 @dataclass
 class GuardState:
     defer_until: datetime | None = None
-    warned_detector_unavailable: bool = False
+    idle: float | None = None
+    busy: bool = False
+    error: str = ""
 
 
 def status_text(cfg: Config, state: GuardState) -> str:
     now = datetime.now()
-    idle = idle_seconds()
-    if should_watch_now(cfg, now):
-        parts = [f"Мониторинг активен с {cfg.begin_hour:02d}:00"]
-    else:
-        parts = [f"Мониторинг выключен до {cfg.begin_hour:02d}:00 или из-за паузы 07:00-17:00"]
+    if state.error:
+        return "Проверка приостановлена\n" + state.error
+    if not should_watch_now(cfg, now):
+        for offset in range(1, 25):
+            start = now + timedelta(hours=offset)
+            if should_watch_now(cfg, start):
+                return f"Мониторинг на паузе\nНачало проверки в {start:%H}:00"
     if state.defer_until and now < state.defer_until:
-        parts.append(f"Выключение отложено до {state.defer_until.strftime('%H:%M')}")
-    if idle is None:
-        parts.append("Не удалось определить неактивность")
-    else:
-        parts.append(f"Неактивность: {int(idle // 60)} мин")
-    return "\n".join(parts)
+        return f"Выключение отложено\nСледующая проверка в {state.defer_until:%H:%M}"
+    if state.idle is None:
+        return "Нет данных о простое\nАвтовыключение приостановлено"
+    return f"Мониторинг активен\nПростой: {int(state.idle // 60)} из {cfg.idle_minutes} мин"
 
 
-def check_once(cfg: Config, state: GuardState, force: bool = False) -> None:
+def active_session() -> bool:
+    session = os.environ.get("XDG_SESSION_ID")
+    if not session:
+        return True
+    return command_output(["loginctl", "show-session", session, "-p", "Active",
+                           "--value"]) == "yes"
+
+
+def check_once(cfg: Config, state: GuardState) -> None:
     now = datetime.now()
-
-    if not force and not should_watch_now(cfg, now):
-        state.defer_until = None
+    if state.busy:
         return
-
-    if not force and state.defer_until and now < state.defer_until:
+    state.error = ""
+    state.idle = None
+    if not should_watch_now(cfg, now) or (state.defer_until and now < state.defer_until):
         return
-
-    idle = idle_seconds()
-    if idle is None:
-        if not state.warned_detector_unavailable:
-            log("cannot determine user idle time; waiting instead of shutting down")
-            state.warned_detector_unavailable = True
-        return
-
-    state.warned_detector_unavailable = False
-    if force or idle >= cfg.idle_minutes * 60:
-        log(f"user idle for {int(idle)} seconds; showing warning")
-        if ask_defer(cfg):
+    state.defer_until = None
+    state.busy = True
+    try:
+        if not active_session():
+            return
+        state.idle = idle_seconds()
+        if state.idle is None or state.idle < cfg.idle_minutes * 60:
+            return
+        if not should_watch_now(cfg, datetime.now()):
+            return
+        answer = ask_defer(cfg)
+        if answer == "defer":
             state.defer_until = datetime.now() + timedelta(minutes=cfg.defer_minutes)
-            log(f"shutdown deferred until {state.defer_until.isoformat(timespec='seconds')}")
-        else:
-            run_shutdown(cfg)
+            log(f"deferred until {state.defer_until}")
+            return
+        if answer not in ("timeout", "shutdown") or not should_watch_now(cfg, datetime.now()):
+            return
+        if not active_session():
+            return
+        if answer == "timeout":
+            # A fresh input event during even a long countdown invalidates it.
+            state.idle = idle_seconds()
+            minimum = (cfg.idle_minutes + cfg.warning_timeout_minutes) * 60
+            if state.idle is None or state.idle < minimum:
+                return
+        if load_config() != cfg or not should_watch_now(cfg, datetime.now()):
+            return
+        subprocess.run(validate_command(cfg.shutdown_command), check=True, timeout=30)
+    except (OSError, ValueError, configparser.Error, subprocess.SubprocessError) as exc:
+        state.error = str(exc)
+        log(state.error)
+    finally:
+        state.busy = False
 
 
-def show_status_dialog(cfg: Config, state: GuardState) -> None:
+def heading(text: str) -> Any:
+    label = Gtk.Label(xalign=0)
+    label.set_markup("<b>" + GLib.markup_escape_text(text) + "</b>")
+    return label
+
+
+def make_dialog(title: str) -> tuple[Any, Any]:
+    dialog = Gtk.Dialog(title=title, use_header_bar=True)
+    dialog.set_default_size(460, -1)
+    if icon_path():
+        dialog.set_icon_from_file(icon_path())
+    box = dialog.get_content_area()
+    box.set_spacing(12)
+    box.set_margin_start(24)
+    box.set_margin_end(24)
+    box.set_margin_top(20)
+    box.set_margin_bottom(20)
+    return dialog, box
+
+
+def ask_defer(cfg: Config) -> str:
     if Gtk is None:
-        return
-    dialog = Gtk.MessageDialog(
-        transient_for=None,
-        flags=0,
-        message_type=Gtk.MessageType.INFO,
-        buttons=Gtk.ButtonsType.OK,
-        text="Idle Shutdown Guard",
-    )
-    dialog.format_secondary_text(status_text(cfg, state))
-    dialog.run()
+        return "cancel"
+    dialog, box = make_dialog("Плановое выключение")
+    dialog.set_keep_above(True)
+    clock = Gtk.Label()
+    progress = Gtk.ProgressBar()
+    box.add(Gtk.Image.new_from_icon_name("system-shutdown-symbolic", Gtk.IconSize.DIALOG))
+    box.add(Gtk.Label(label="Компьютер выключится через"))
+    box.add(clock)
+    box.add(progress)
+    box.add(Gtk.Label(label="Несохранённые изменения могут быть потеряны.", wrap=True))
+    postpone = Gtk.Button(label=f"Отложить на {cfg.defer_minutes} мин")
+    postpone.get_style_context().add_class("suggested-action")
+    postpone.connect("clicked", lambda *_: dialog.response(Gtk.ResponseType.YES))
+    box.add(postpone)
+    shutdown = Gtk.Button(label="Выключить сейчас")
+    shutdown.get_style_context().add_class("destructive-action")
+    shutdown.connect("clicked", lambda *_: dialog.response(Gtk.ResponseType.NO))
+    box.add(shutdown)
+    duration = cfg.warning_timeout_minutes * 60
+    deadline = time.monotonic() + duration
+    previous = time.time()
+
+    def tick() -> bool:
+        nonlocal previous
+        now = time.monotonic()
+        remaining = max(0, math.ceil(deadline - now))
+        wall = time.time()
+        if not should_watch_now(cfg, datetime.now()) or not 0 <= wall - previous <= 5:
+            dialog.response(Gtk.ResponseType.CANCEL)
+        elif not remaining:
+            dialog.response(Gtk.ResponseType.APPLY)
+        else:
+            clock.set_markup(f'<span size="32000" weight="bold">{remaining//60:02}:{remaining%60:02}</span>')
+            progress.set_fraction(remaining / duration)
+        previous = wall
+        return True
+
+    if not should_watch_now(cfg, datetime.now()):
+        dialog.destroy()
+        return "cancel"
+    tick()
+    dialog.show_all()
+    postpone.grab_focus()
+    timer = GLib.timeout_add(250, tick)
+    try:
+        response = dialog.run()
+    finally:
+        GLib.source_remove(timer)
+        dialog.destroy()
+    if response == Gtk.ResponseType.CANCEL:
+        return "cancel"
+    if response == Gtk.ResponseType.APPLY:
+        return "timeout"
+    if response == Gtk.ResponseType.NO:
+        return "shutdown"
+    return "defer"
+
+
+def show_status_dialog(cfg: Config, state: GuardState) -> bool:
+    dialog, box = make_dialog("Контроль выключения")
+    dialog.add_button("Настройки", Gtk.ResponseType.OK)
+    title, detail = status_text(cfg, state).split("\n", 1)
+    box.add(heading(title))
+    box.add(Gtk.Label(label=detail, xalign=0, wrap=True, max_width_chars=48))
+    if state.idle is not None and not state.error:
+        bar = Gtk.ProgressBar()
+        bar.set_fraction(min(1, state.idle / (cfg.idle_minutes * 60)))
+        box.add(bar)
+    box.add(Gtk.Separator())
+    box.add(Gtk.Label(label="Ежедневная пауза    07:00 – 17:00", xalign=0))
+    dialog.show_all()
+    response = dialog.run()
     dialog.destroy()
+    return response == Gtk.ResponseType.OK
 
 
 def show_settings_dialog(cfg: Config) -> Config | None:
-    if Gtk is None:
-        return None
-
-    dialog = Gtk.Dialog(title="Настройки выключения", flags=0)
+    dialog, box = make_dialog("Автовыключение")
     dialog.add_button("Отмена", Gtk.ResponseType.CANCEL)
-    dialog.add_button("Сохранить", Gtk.ResponseType.OK)
-    dialog.set_default_size(520, 260)
+    save = dialog.add_button("Сохранить", Gtk.ResponseType.OK)
+    save.get_style_context().add_class("suggested-action")
+    grid = Gtk.Grid(column_spacing=24, row_spacing=10)
+    box.add(heading("Расписание"))
+    box.add(grid)
 
-    area = dialog.get_content_area()
-    grid = Gtk.Grid(column_spacing=12, row_spacing=10, margin=16)
-    area.add(grid)
+    def row(parent, index, name, widget):
+        label = Gtk.Label(label=name, hexpand=True, xalign=0)
+        widget.get_accessible().set_name(name)
+        parent.attach(label, 0, index, 1, 1)
+        parent.attach(widget, 1, index, 1, 1)
 
-    tray_check = Gtk.CheckButton(label="Показывать иконку в трее")
-    tray_check.set_active(cfg.tray_enabled)
+    def number(index, name, value, low, high, parent=grid):
+        spin = Gtk.SpinButton.new_with_range(low, high, 1)
+        spin.set_value(value)
+        spin.set_width_chars(5)
+        row(parent, index, name, spin)
+        return spin
 
-    begin = Gtk.SpinButton.new_with_range(0, 23, 1)
-    begin.set_value(cfg.begin_hour)
-    idle = Gtk.SpinButton.new_with_range(1, 1440, 1)
-    idle.set_value(cfg.idle_minutes)
-    timeout = Gtk.SpinButton.new_with_range(1, 60, 1)
-    timeout.set_value(cfg.warning_timeout_minutes)
-    defer = Gtk.SpinButton.new_with_range(1, 1440, 1)
-    defer.set_value(cfg.defer_minutes)
-    interval = Gtk.SpinButton.new_with_range(5, 3600, 5)
-    interval.set_value(cfg.check_interval_seconds)
-    shutdown = Gtk.Entry()
-    shutdown.set_text(cfg.shutdown_command)
-
-    rows = [
-        ("Начинать предупреждать после часа", begin),
-        ("Неактивность до предупреждения, минут", idle),
-        ("Ожидание ответа, минут", timeout),
-        ("Отложить на, минут", defer),
-        ("Интервал проверки, секунд", interval),
-        ("Команда выключения", shutdown),
-    ]
-
-    grid.attach(tray_check, 0, 0, 2, 1)
-    for row, (label, widget) in enumerate(rows, start=1):
-        grid.attach(Gtk.Label(label=label, xalign=0), 0, row, 1, 1)
-        grid.attach(widget, 1, row, 1, 1)
-
+    begin = Gtk.ComboBoxText()
+    for hour in range(24):
+        begin.append_text(f"{hour:02}:00")
+    begin.set_active(cfg.begin_hour)
+    row(grid, 0, "Начало мониторинга", begin)
+    pause = Gtk.Label(label="Пауза каждый день с 07:00 до 17:00", xalign=0)
+    grid.attach(pause, 0, 1, 2, 1)
+    grid.attach(Gtk.Separator(), 0, 2, 2, 1)
+    grid.attach(heading("Предупреждение"), 0, 3, 2, 1)
+    idle = number(4, "Простой до показа, мин", cfg.idle_minutes, 1, 1440)
+    timeout = number(5, "Время на ответ, мин", cfg.warning_timeout_minutes, 1, 60)
+    defer = number(6, "Отложить на, мин", cfg.defer_minutes, 1, 1440)
+    box.add(Gtk.Separator())
+    tray = Gtk.Switch(active=cfg.tray_enabled, halign=Gtk.Align.END)
+    options = Gtk.Grid()
+    row(options, 0, "Значок в трее", tray)
+    box.add(options)
+    more = Gtk.Expander(label="Дополнительно")
+    extra = Gtk.Grid(row_spacing=10, margin_top=12)
+    interval = number(0, "Интервал проверки, с", cfg.check_interval_seconds, 5, 3600, extra)
+    command = Gtk.Entry(text=cfg.shutdown_command)
+    command.get_accessible().set_name("Команда выключения")
+    extra.attach(Gtk.Label(label="Команда выключения", xalign=0), 0, 1, 2, 1)
+    extra.attach(command, 0, 2, 2, 1)
+    more.add(extra)
+    box.add(more)
+    error = Gtk.Label(wrap=True, max_width_chars=46, xalign=0)
+    error.get_style_context().add_class("error")
+    box.add(error)
     dialog.show_all()
-    response = dialog.run()
-    if response != Gtk.ResponseType.OK:
+    error.hide()
+    try:
+        while dialog.run() == Gtk.ResponseType.OK:
+            for spin in (idle, timeout, defer, interval):
+                spin.update()
+            updated = Config(tray.get_active(), begin.get_active(), idle.get_value_as_int(),
+                             timeout.get_value_as_int(), defer.get_value_as_int(),
+                             interval.get_value_as_int(), command.get_text().strip())
+            try:
+                save_user_config(updated)
+                return updated
+            except (OSError, ValueError) as exc:
+                more.set_expanded(True)
+                error.set_text(str(exc))
+                error.show()
+                command.grab_focus()
+    finally:
         dialog.destroy()
-        return None
-
-    updated = Config(
-        tray_enabled=tray_check.get_active(),
-        begin_hour=begin.get_value_as_int(),
-        idle_minutes=idle.get_value_as_int(),
-        warning_timeout_minutes=timeout.get_value_as_int(),
-        defer_minutes=defer.get_value_as_int(),
-        check_interval_seconds=interval.get_value_as_int(),
-        shutdown_command=shutdown.get_text().strip(),
-    )
-    dialog.destroy()
-    save_user_config(updated)
-    log(f"saved user settings to {USER_CONFIG}")
-    return updated
+    return None
 
 
 def run_tray_loop() -> int:
-    if not load_gtk():
-        log("GTK is unavailable; running without tray")
-        return run_daemon_loop()
-
-    log("started with tray")
     state = GuardState()
-    cfg_holder = {"cfg": load_config()}
-    status_icon = Gtk.StatusIcon()
-    found_icon = icon_path()
-    if found_icon:
-        status_icon.set_from_file(found_icon)
+    cfg = Config()
+    next_check = 0.0
+    last_hour = None
+    editing = False
+    icon = Gtk.StatusIcon()
+    if icon_path():
+        icon.set_from_file(icon_path())
     else:
-        status_icon.set_from_icon_name("system-shutdown")
-    status_icon.set_title("Idle Shutdown Guard")
-    status_icon.set_tooltip_text("Idle Shutdown Guard")
-    status_icon.set_visible(True)
+        icon.set_from_icon_name("system-shutdown")
+    icon.set_title("Idle Shutdown Guard")
 
-    def refresh_timer() -> bool:
-        cfg_holder["cfg"] = load_config()
-        check_once(cfg_holder["cfg"], state)
-        status_icon.set_tooltip_text(status_text(cfg_holder["cfg"], state))
+    def refresh(force=False):
+        nonlocal cfg, next_check, last_hour
+        if state.busy:
+            return True
+        try:
+            current = load_config()
+        except (ValueError, OSError, configparser.Error) as exc:
+            if state.error != str(exc):
+                log(str(exc))
+            state.error = str(exc)
+            next_check = 0
+        else:
+            if force or current != cfg or datetime.now().hour != last_hour or time.monotonic() >= next_check:
+                cfg = current
+                icon.set_visible(cfg.tray_enabled)
+                check_once(cfg, state)
+                now = datetime.now()
+                delay = cfg.check_interval_seconds
+                if state.defer_until and state.defer_until > now:
+                    delay = min(delay, (state.defer_until - now).total_seconds())
+                last_hour = now.hour
+                next_check = time.monotonic() + delay
+        icon.set_tooltip_text(status_text(cfg, state))
         return True
 
-    def popup_menu(icon: Any, button: int, activate_time: int) -> None:
+    def settings(*_):
+        nonlocal editing
+        if editing or state.busy:
+            return
+        editing = True
+        try:
+            try:
+                current = load_config()
+            except (OSError, ValueError, configparser.Error) as exc:
+                state.error = str(exc)
+                show_status_dialog(cfg, state)
+                return
+            if show_settings_dialog(current):
+                refresh(True)
+        finally:
+            editing = False
+
+    def status(*_):
+        if not state.busy and show_status_dialog(cfg, state):
+            settings()
+
+    def manual(*_):
+        refresh(True)
+        status()
+
+    def popup_menu(icon, button, activate_time):
+        if state.busy:
+            return
         menu = Gtk.Menu()
-
-        status_item = Gtk.MenuItem(label="Статус")
-        settings_item = Gtk.MenuItem(label="Настройки")
-        check_item = Gtk.MenuItem(label="Проверить сейчас")
-        quit_item = Gtk.MenuItem(label="Выход")
-
-        status_item.connect("activate", lambda *_: show_status_dialog(cfg_holder["cfg"], state))
-
-        def open_settings(*_: Any) -> None:
-            updated = show_settings_dialog(cfg_holder["cfg"])
-            if updated is not None:
-                cfg_holder["cfg"] = updated
-                status_icon.set_tooltip_text(status_text(updated, state))
-
-        settings_item.connect("activate", open_settings)
-        check_item.connect("activate", lambda *_: check_once(cfg_holder["cfg"], state, force=True))
-        quit_item.connect("activate", lambda *_: Gtk.main_quit())
-
-        for item in (status_item, settings_item, check_item, quit_item):
+        for title, action in (("Статус", status), ("Настройки", settings),
+                              ("Проверить сейчас", manual), ("Выход", lambda *_: Gtk.main_quit())):
+            item = Gtk.MenuItem(label=title)
+            item.connect("activate", action)
             menu.append(item)
         menu.show_all()
         menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time)
 
-    status_icon.connect("popup-menu", popup_menu)
-    status_icon.connect("activate", lambda *_: show_status_dialog(cfg_holder["cfg"], state))
-    GLib.timeout_add_seconds(max(5, cfg_holder["cfg"].check_interval_seconds), refresh_timer)
-    refresh_timer()
+    icon.connect("popup-menu", popup_menu)
+    icon.connect("activate", status)
+    GLib.timeout_add_seconds(1, refresh)
+    refresh()
     Gtk.main()
     return 0
 
 
-def run_daemon_loop() -> int:
-    log("started")
-    state = GuardState()
-
-    while True:
-        cfg = load_config()
-        check_once(cfg, state)
-        time.sleep(cfg.check_interval_seconds)
-
-
 def main() -> int:
-    cfg = load_config()
-    if cfg.tray_enabled:
+    import fcntl
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--settings", action="store_true")
+    args = parser.parse_args()
+    if not load_gtk():
+        log("GTK or display unavailable; automatic shutdown disabled")
+        return 1
+    if args.settings:
+        try:
+            cfg = load_config()
+        except (ValueError, OSError, configparser.Error) as exc:
+            log(str(exc))
+            dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                       buttons=Gtk.ButtonsType.CLOSE,
+                                       text="Ошибка чтения настроек")
+            dialog.format_secondary_text(str(exc))
+            dialog.run()
+            dialog.destroy()
+            return 1
+        show_settings_dialog(cfg)
+        return 0
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or USER_CONFIG.parent)
+    runtime.mkdir(parents=True, exist_ok=True)
+    with (runtime / (APP_NAME + ".lock")).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("already running")
+            return 0
         return run_tray_loop()
-    return run_daemon_loop()
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except KeyboardInterrupt:
-        log("stopped")
         raise SystemExit(0)

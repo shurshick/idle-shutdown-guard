@@ -15,8 +15,10 @@
   запускается в графической сессии пользователя автоматически.
 - Активность определяется через `xprintidle` на X11, если он установлен.
 - Если `xprintidle` недоступен, используется `systemd-logind`.
-- Диалог показывается через `zenity`, затем через `kdialog`, затем через
-  критическое уведомление `notify-send` без возможности отложить.
+- Предупреждение требует GTK 3 и графического сеанса. Без них выключения нет.
+  Закрытие окна или Esc равнозначны отсрочке. Кнопка «Выключить сейчас»
+  не ждёт окончания таймера. По тайм-ауту программа ещё раз проверяет
+  простой, расписание и настройки. Ручная проверка не обходит ограничения.
 - После отсрочки служба не выключает компьютер только по таймеру. Когда
   отсрочка закончилась, она снова проверяет реальную неактивность: если
   активности не было, предупреждение появится снова; если пользователь работал,
@@ -58,8 +60,11 @@ shutdown_command = systemctl poweroff --ignore-inhibitors
 ночью. С 07:00 до 16:59 мониторинг всегда выключен независимо от этой
 настройки.
 
-`tray_enabled = yes` включает иконку в трее. Если GTK или системный трей
-недоступны, служба автоматически продолжит работу без иконки.
+`tray_enabled = yes` включает иконку в трее. Без трея откройте «Настройки
+автовыключения» из меню приложений или запустите `idle-shutdown-guard --settings`.
+Сохранённые изменения применяются автоматически. Старт в диапазоне 07:00–16:59
+переносится на 17:00. При старте в 01:00–06:00 мониторинг идёт с указанного
+часа до 07:00 и с 17:00 до полуночи.
 
 Настройки из формы сохраняются в:
 
@@ -75,18 +80,11 @@ sudo install -Dpm0644 config/config.ini /etc/idle-shutdown-guard/config.ini
 sudo install -Dpm0644 systemd/idle-shutdown-guard.service /usr/lib/systemd/user/idle-shutdown-guard.service
 sudo install -Dpm0644 desktop/idle-shutdown-guard.desktop /etc/xdg/autostart/idle-shutdown-guard.desktop
 sudo install -Dpm0644 icons/idle-shutdown-guard.svg /usr/share/icons/hicolor/scalable/apps/idle-shutdown-guard.svg
-systemctl --user daemon-reload
-systemctl --user enable --now idle-shutdown-guard.service
+sudo install -Dpm0644 desktop/idle-shutdown-guard-settings.desktop /usr/share/applications/idle-shutdown-guard-settings.desktop
 ```
 
-Чтобы служба продолжала работать после выхода из сессии, можно включить linger:
-
-```bash
-sudo loginctl enable-linger "$USER"
-```
-
-Обычно для настольного ПК linger не нужен: служба должна работать именно пока
-открыта пользовательская графическая сессия.
+Достаточно заново войти в графический сеанс. Служба systemd нужна только
+как альтернатива XDG-автозапуску.
 
 ## Сборка RPM
 
@@ -121,14 +119,10 @@ Workflow `.github/workflows/release-packages.yml` собирает устано�
 RPM-пакет можно распространять на RedOS 8 через RedADM. Памятка лежит в
 `docs/redadm-redos8.md`.
 
-После установки:
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now idle-shutdown-guard.service
-```
-
 ## Проверка
+
+Автотесты с GTK: `xvfb-run -a python3 -m pytest -q`. Команда выключения
+в тестах подменена.
 
 Для теста можно временно поставить:
 

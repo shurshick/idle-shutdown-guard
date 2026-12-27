@@ -14,7 +14,7 @@ bash scripts/build-packages.sh 0.2.3
 2. Взять пакет из `dist/`, например:
 
 ```text
-idle-shutdown-guard-0.2.3-1.noarch.rpm
+idle-shutdown-guard-0.2.3-3.noarch.rpm
 ```
 
 3. Загрузить RPM в RedADM и назначить установку на нужную группу клиентов.
@@ -31,7 +31,7 @@ idle-shutdown-guard-0.2.3-1.noarch.rpm
 ## Что проверить на RedOS 8
 
 - В репозиториях клиентов доступны зависимости `python3`, `python3-gobject`,
-  `gtk3`, `systemd`, `zenity`.
+  `gtk3`, `systemd`. Нужен Python 3.7 или новее.
 - Для более точного определения простоя на X11 желательно установить
   `xprintidle`.
 - Пользовательская графическая сессия должна разрешать локальному активному

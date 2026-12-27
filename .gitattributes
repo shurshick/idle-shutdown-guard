@@ -2,5 +2,7 @@
 *.service text eol=lf
 *.spec text eol=lf
 *.ini text eol=lf
+*.desktop text eol=lf
+packaging/deb/* text eol=lf
 *.yml text eol=lf
 src/idle-shutdown-guard text eol=lf

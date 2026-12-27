@@ -1,6 +1,6 @@
 Name:           idle-shutdown-guard
 Version:        0.2.3
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        User-session idle shutdown guard
 %{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
 
@@ -8,11 +8,10 @@ License:        MIT
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 BuildRequires:  systemd-rpm-macros
-Requires:       python3
+Requires:       python3 >= 3.7
 Requires:       python3-gobject
 Requires:       gtk3
 Requires:       systemd
-Requires:       zenity
 Suggests:       xprintidle
 
 %description
@@ -36,6 +35,8 @@ install -Dpm0644 icons/idle-shutdown-guard.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/idle-shutdown-guard.svg
 install -Dpm0644 desktop/idle-shutdown-guard.desktop \
   %{buildroot}%{_sysconfdir}/xdg/autostart/idle-shutdown-guard.desktop
+install -Dpm0644 desktop/idle-shutdown-guard-settings.desktop \
+  %{buildroot}%{_datadir}/applications/idle-shutdown-guard-settings.desktop
 
 %files
 %{_bindir}/idle-shutdown-guard
@@ -43,8 +44,12 @@ install -Dpm0644 desktop/idle-shutdown-guard.desktop \
 %{_userunitdir}/idle-shutdown-guard.service
 %{_datadir}/icons/hicolor/scalable/apps/idle-shutdown-guard.svg
 %{_sysconfdir}/xdg/autostart/idle-shutdown-guard.desktop
+%{_datadir}/applications/idle-shutdown-guard-settings.desktop
 
 %changelog
+* Mon Dec 28 2026 Codex <codex@example.invalid> - 0.2.3-3
+- Recheck idle state, prevent duplicate monitors and update GTK dialogs.
+
 * Tue Jun 16 2026 Codex <codex@example.invalid> - 0.2.3-2
 - Change default monitoring start hour to 19:00.
 
